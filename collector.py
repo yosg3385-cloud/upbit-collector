@@ -24,7 +24,7 @@ KST = 'Asia/Seoul'
 BAR = pd.Timedelta(minutes=15)
 sess = requests.Session()
 
-COLS = ['id', 'type', 'coin', 'bar_kst', 'bar_utc', 'close', 'turnover24_mil', 'range24_pct',
+COLS = ['id', 'set', 'type', 'coin', 'bar_kst', 'bar_utc', 'close', 'turnover24_mil', 'range24_pct',
         'rsi', 'rsi_peak', 'rsi_trough', 'rsi_depth', 'pullback_pct', 'spanb_dist_pct',
         'tenkan_dist_pct', 'since_below', 'since_touch', 'higher_low', 'passed', 'failed',
         'n_failed', 'status', 'entry_price', 'outcome', 'ret_net_pct', 'bars_held',
@@ -263,10 +263,10 @@ def rnd(v, nd=2):
         return ''
 
 
-def make_record(kind, sym, f, i, t, passed, failed):
+def make_record(kind, sym, f, i, t, passed, failed, set_name):
     sb, tk = f['spanB'][i], f['tenkan'][i]
     return {
-        'id': f"{sym}|{t.strftime('%Y%m%d%H%M')}", 'type': kind, 'coin': sym,
+        'id': f"{sym}|{t.strftime('%Y%m%d%H%M')}", 'set': set_name, 'type': kind, 'coin': sym,
         'bar_kst': t.tz_convert(KST).strftime('%Y-%m-%d %H:%M'),
         'bar_utc': t.strftime('%Y-%m-%dT%H:%M:%S'),
         'close': f['close'][i], 'turnover24_mil': rnd(f['turn24'][i], 0), 'range24_pct': rnd(f['range24'][i] * 100),
@@ -280,14 +280,35 @@ def make_record(kind, sym, f, i, t, passed, failed):
         'bars_held': '', 'mfe_pct': '', 'mae_pct': '', 'labeled_kst': '', 'chart': ''}
 
 
-def load_log(path):
+def load_log(path, set_name):
     if os.path.exists(path):
         df = pd.read_csv(path, encoding='utf-8-sig', dtype=str, keep_default_na=False)
         for c in COLS:
             if c not in df.columns:
                 df[c] = ''
+        df.loc[df['set'] == '', 'set'] = set_name
         return df[COLS]
     return pd.DataFrame(columns=COLS)
+
+
+def resolve_sets(cfg):
+    """조건식 묶음 읽기. 예전 형식(ON/P만 있는 설정)이면 A 하나로 취급"""
+    if 'SETS' not in cfg:
+        return {'A': {'ON': cfg['ON'], 'P': cfg['P']}}
+    sets = {}
+    for name, d in cfg['SETS'].items():
+        if name.startswith('_'):
+            continue
+        if 'base' in d:
+            b = sets[d['base']]
+            sets[name] = {'ON': {**b['ON'], **d.get('ON_override', {})},
+                          'P': {**b['P'], **d.get('P_override', {})}}
+        else:
+            sets[name] = {'ON': d['ON'], 'P': d['P']}
+    return sets
+
+
+WINDOW_KEYS = ['HL_RECENT', 'HL_PREV', 'TOUCH_TOL', 'RSI_WIN', 'PEAK_LOOKBACK', 'BASE_LOOKBACK']
 
 
 def main():
@@ -299,27 +320,37 @@ def main():
     args = ap.parse_args()
 
     cfg = json.load(open(args.config, encoding='utf-8'))
-    P, ON = cfg['P'], cfg['ON']
-    active = [k for k, v in ON.items() if v]
-    hard = [k for k in ('turnover', 'range24') if k in active]
+    sets = resolve_sets(cfg)
     os.makedirs(args.data_dir, exist_ok=True); os.makedirs(args.chart_dir, exist_ok=True)
-    sig_path = os.path.join(args.data_dir, 'signals.csv')
     log_path = os.path.join(args.data_dir, 'run_log.csv')
+
+    def sig_path(name):
+        d = os.path.join(args.data_dir, name)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, 'signals.csv')
+
+    legacy = os.path.join(args.data_dir, 'signals.csv')      # 예전 한 개짜리 기록 → A 폴더로 이동
+    if 'A' in sets and os.path.exists(legacy) and not os.path.exists(sig_path('A')):
+        os.replace(legacy, sig_path('A'))
+        print('예전 data/signals.csv 를 data/A/signals.csv 로 옮겼습니다')
 
     now = pd.Timestamp(args.now, tz='UTC') if args.now else pd.Timestamp.now(tz='UTC')
     last_bar = now.floor('15min') - BAR                   # 마지막으로 완성된 봉의 시작 시각
-    print(f'[{now.tz_convert(KST):%Y-%m-%d %H:%M} KST] 수집 시작, 마지막 완성 봉 {last_bar.tz_convert(KST):%H:%M} 시작')
+    print(f'[{now.tz_convert(KST):%Y-%m-%d %H:%M} KST] 수집 시작, 조건식 {list(sets)}, 마지막 완성 봉 {last_bar.tz_convert(KST):%H:%M} 시작')
 
-    old = load_log(sig_path)
+    logs = {name: load_log(sig_path(name), name) for name in sets}
     errors = 0
     markets = krw_markets()
     turn = tickers_turnover(markets)
-    floor_won = P['MIN_TURNOVER_MIL'] * 1e6 * 0.8
+    mins = [d['P']['MIN_TURNOVER_MIL'] for d in sets.values() if d['ON'].get('turnover')] or [0]
+    floor_won = min(mins) * 1e6 * 0.8
     cands = sorted([m for m in markets if turn.get(m, 0) >= floor_won], key=lambda m: -turn[m])
     cands = cands[:cfg['MAX_COINS_PER_RUN']]
-    pend = old[old['status'] == 'pending']
-    need = list(dict.fromkeys(cands + list(pend['coin'])))
-    print(f'후보 종목 {len(cands)}개 (거래대금 기준), 결과 대기 {len(pend)}건')
+    pend_coins = []
+    for lg in logs.values():
+        pend_coins += list(lg.loc[lg['status'] == 'pending', 'coin'])
+    need = list(dict.fromkeys(cands + pend_coins))
+    print(f'후보 종목 {len(cands)}개 (거래대금 기준), 결과 대기 {len(pend_coins)}건')
 
     frames = {}
     for m in need:
@@ -331,83 +362,101 @@ def main():
             errors += 1
             print(f'  {m} 받기 실패: {ex}')
 
-    # 1) 결과 대기 건 판정
-    labeled = 0
-    for k, row in old[old['status'] == 'pending'].iterrows():
-        df = frames.get(row['coin'])
-        if df is None:
-            continue
-        t = pd.Timestamp(row['bar_utc'], tz='UTC')
-        if t not in df.index:
-            old.loc[k, ['status', 'outcome']] = ['done', '데이터없음']
-            continue
-        res = label_outcome(df, df.index.get_loc(t), cfg)
-        if res is None:
-            continue
-        for key, v in res.items():
-            old.loc[k, key] = str(int(v)) if key == 'bars_held' else str(rnd(v, 4))
-        old.loc[k, ['status', 'outcome', 'labeled_kst']] = ['done', res['outcome'], now.tz_convert(KST).strftime('%Y-%m-%d %H:%M')]
-        labeled += 1
+    # 1) 결과 대기 건 판정 (조건식마다)
+    labeled = {name: 0 for name in sets}
+    for name, old in logs.items():
+        for k, row in old[old['status'] == 'pending'].iterrows():
+            df = frames.get(row['coin'])
+            if df is None:
+                continue
+            t = pd.Timestamp(row['bar_utc'], tz='UTC')
+            if t not in df.index:
+                old.loc[k, ['status', 'outcome']] = ['done', '데이터없음']
+                continue
+            res = label_outcome(df, df.index.get_loc(t), cfg)
+            if res is None:
+                continue
+            for key, v in res.items():
+                old.loc[k, key] = str(int(v)) if key == 'bars_held' else str(rnd(v, 4))
+            old.loc[k, ['status', 'outcome', 'labeled_kst']] = ['done', res['outcome'], now.tz_convert(KST).strftime('%Y-%m-%d %H:%M')]
+            labeled[name] += 1
 
-    # 2) 새 신호 찾기
-    hist = {}
-    for _, r in old.iterrows():
-        hist.setdefault(r['coin'], []).append((pd.Timestamp(r['bar_utc'], tz='UTC'), r['type']))
-    known = set(old['id'])
-    new_rows, charts = [], 0
+    # 2) 새 신호 찾기 (조건식마다)
+    hist = {name: {} for name in sets}
+    known = {name: set(lg['id']) for name, lg in logs.items()}
+    for name, lg in logs.items():
+        for _, r in lg.iterrows():
+            hist[name].setdefault(r['coin'], []).append((pd.Timestamp(r['bar_utc'], tz='UTC'), r['type']))
+    new_rows = {name: [] for name in sets}
+    charts = 0
     K, CD = cfg['SCAN_LAST_BARS'], pd.Timedelta(minutes=15 * cfg['COOLDOWN_BARS'])
     for m in cands:
         df = frames.get(m)
         if df is None:
             continue
-        try:
-            f = build_features(df, P)
-            cm = {k: signal_mask(f, P, {k: True}) for k in active}
-            for i in range(f['n'] - K, f['n']):
-                passed = [k for k in active if cm[k][i]]
-                failed = [k for k in active if not cm[k][i]]
-                if not failed:
-                    kind = 'SIGNAL'
-                elif cfg['NEAR_ENABLED'] and len(failed) <= cfg['NEAR_MAX_FAILED'] and all(cm[h][i] for h in hard):
-                    kind = 'NEAR'
-                else:
-                    continue
-                t = df.index[i]
-                rid = f"{m}|{t.strftime('%Y%m%d%H%M')}"
-                if rid in known:
-                    continue
-                if any(pd.Timedelta(0) < (t - bt) < CD and (kind == 'NEAR' or kd == 'SIGNAL') for bt, kd in hist.get(m, [])):
-                    continue
-                rec = make_record(kind, m, f, i, t, passed, failed)
-                if (kind == 'SIGNAL' or cfg['SAVE_CHART_FOR_NEAR']) and charts < cfg['MAX_CHARTS_PER_RUN']:
-                    try:
-                        fn = f"{t.tz_convert(KST).strftime('%Y%m%d_%H%M')}_{m}_{kind}.png"
-                        info = (f"turnover24 {f['turn24'][i]:,.0f}M  range24 {f['range24'][i]*100:.1f}%  RSI {f['rsi'][i]:.1f} "
-                                f"(peak {f['rsi_pk'][i]:.0f} / trough {f['rsi_tr'][i]:.0f})\n"
-                                f"pullback {f['pb'][i]*100:.1f}%  spanB dist {rec['spanb_dist_pct']}%  failed: {','.join(failed) or '-'}")
-                        make_chart(df, f, i, os.path.join(args.chart_dir, fn),
-                                   f"{m} | {t.tz_convert(KST):%Y-%m-%d %H:%M} KST | {kind}", info, cfg)
-                        rec['chart'] = f'charts/{fn}'
-                        charts += 1
-                    except Exception as ex:
-                        print(f'  차트 실패 {m}: {ex}')
-                new_rows.append(rec); known.add(rid)
-                hist.setdefault(m, []).append((t, kind))
-                print(f'  {kind}: {m} {rec["bar_kst"]} 가격 {rec["close"]} 실패조건 [{rec["failed"]}]')
-        except Exception as ex:
-            errors += 1
-            print(f'  {m} 계산 실패: {ex}')
+        fcache = {}
+        for name, d in sets.items():
+            P, ON = d['P'], d['ON']
+            active = [k for k, v in ON.items() if v]
+            hard = [k for k in ('turnover', 'range24') if k in active]
+            try:
+                wk = tuple(P[k] for k in WINDOW_KEYS)
+                if wk not in fcache:
+                    fcache[wk] = build_features(df, P)
+                f = fcache[wk]
+                cm = {k: signal_mask(f, P, {k: True}) for k in active}
+                for i in range(f['n'] - K, f['n']):
+                    passed = [k for k in active if cm[k][i]]
+                    failed = [k for k in active if not cm[k][i]]
+                    if not failed:
+                        kind = 'SIGNAL'
+                    elif cfg['NEAR_ENABLED'] and len(failed) <= cfg['NEAR_MAX_FAILED'] and all(cm[h][i] for h in hard):
+                        kind = 'NEAR'
+                    else:
+                        continue
+                    t = df.index[i]
+                    rid = f"{m}|{t.strftime('%Y%m%d%H%M')}"
+                    if rid in known[name]:
+                        continue
+                    if any(pd.Timedelta(0) < (t - bt) < CD and (kind == 'NEAR' or kd == 'SIGNAL') for bt, kd in hist[name].get(m, [])):
+                        continue
+                    rec = make_record(kind, m, f, i, t, passed, failed, name)
+                    if kind == 'SIGNAL' or cfg['SAVE_CHART_FOR_NEAR']:
+                        tag = '' if kind == 'SIGNAL' else f'_{name}'      # SIGNAL 차트는 조건식끼리 같은 파일을 같이 씀
+                        fn = f"{t.tz_convert(KST).strftime('%Y%m%d_%H%M')}_{m}_{kind}{tag}.png"
+                        fpath = os.path.join(args.chart_dir, fn)
+                        if os.path.exists(fpath):
+                            rec['chart'] = f'charts/{fn}'
+                        elif charts < cfg['MAX_CHARTS_PER_RUN']:
+                            try:
+                                info = (f"turnover24 {f['turn24'][i]:,.0f}M  range24 {f['range24'][i]*100:.1f}%  RSI {f['rsi'][i]:.1f} "
+                                        f"(peak {f['rsi_pk'][i]:.0f} / trough {f['rsi_tr'][i]:.0f})\n"
+                                        f"pullback {f['pb'][i]*100:.1f}%  spanB dist {rec['spanb_dist_pct']}%  set {name}  failed: {','.join(failed) or '-'}")
+                                make_chart(df, f, i, fpath, f"{m} | {t.tz_convert(KST):%Y-%m-%d %H:%M} KST | {kind}", info, cfg)
+                                rec['chart'] = f'charts/{fn}'
+                                charts += 1
+                            except Exception as ex:
+                                print(f'  차트 실패 {m}: {ex}')
+                    new_rows[name].append(rec); known[name].add(rid)
+                    hist[name].setdefault(m, []).append((t, kind))
+                    print(f'  [{name}] {kind}: {m} {rec["bar_kst"]} 가격 {rec["close"]} 실패조건 [{rec["failed"]}]')
+            except Exception as ex:
+                errors += 1
+                print(f'  [{name}] {m} 계산 실패: {ex}')
 
-    out = pd.concat([old, pd.DataFrame(new_rows, columns=COLS)], ignore_index=True) if new_rows else old
-    out.to_csv(sig_path, index=False, encoding='utf-8-sig')
-
-    n_sig = sum(r['type'] == 'SIGNAL' for r in new_rows)
-    runlog = pd.DataFrame([{'run_kst': now.tz_convert(KST).strftime('%Y-%m-%d %H:%M'), 'scanned': len(frames),
-                            'new_signal': n_sig, 'new_near': len(new_rows) - n_sig, 'labeled': labeled, 'errors': errors}])
+    runrows = []
+    for name, old in logs.items():
+        nr = new_rows[name]
+        out = pd.concat([old, pd.DataFrame(nr, columns=COLS)], ignore_index=True) if nr else old
+        out.to_csv(sig_path(name), index=False, encoding='utf-8-sig')
+        n_sig = sum(r['type'] == 'SIGNAL' for r in nr)
+        runrows.append({'run_kst': now.tz_convert(KST).strftime('%Y-%m-%d %H:%M'), 'set': name, 'scanned': len(frames),
+                        'new_signal': n_sig, 'new_near': len(nr) - n_sig, 'labeled': labeled[name], 'errors': errors})
+        print(f'[{name}] 완료: 새 SIGNAL {n_sig}, 새 NEAR {len(nr) - n_sig}, 결과 채움 {labeled[name]}, 오류 {errors}')
+    runlog = pd.DataFrame(runrows)
     if os.path.exists(log_path):
         runlog = pd.concat([pd.read_csv(log_path, encoding='utf-8-sig'), runlog], ignore_index=True).tail(3000)
     runlog.to_csv(log_path, index=False, encoding='utf-8-sig')
-    print(f'완료: 새 SIGNAL {n_sig}, 새 NEAR {len(new_rows) - n_sig}, 결과 채움 {labeled}, 오류 {errors}')
 
 
 if __name__ == '__main__':

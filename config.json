@@ -1,59 +1,66 @@
 {
   "_안내": "이 파일의 숫자만 바꾸면 됩니다. 글자 앞뒤의 따옴표와 쉼표는 지우지 마세요. _로 시작하는 줄은 설명이라 프로그램이 무시합니다.",
-
-  "_설명_ON": "true = 이 조건을 사용, false = 사용 안 함. 켜진 조건을 모두 만족하면 SIGNAL, 설정한 개수만큼만 모자라면 NEAR로 기록됩니다.",
-  "ON": {
-    "turnover": true,
-    "range24": true,
-    "higher_low": true,
-    "above_tenkan": true,
-    "spanb": true,
-    "rsi60": true,
-    "rsi_trough": true,
-    "rsi_rebound": true,
-    "rsi_depth": false,
-    "pullback": false,
-    "base_hold": false
+  "SETS": {
+    "_설명": "조건식 묶음입니다. A가 기본이고, B는 'A와 같되 아래 항목만 바꾼 것'입니다. 같은 실행에서 A와 B를 각각 판정해서 data/A, data/B 폴더에 따로 저장합니다. B를 쓰지 않으려면 B 부분을 통째로 지우세요(앞의 쉼표도 함께).",
+    "A": {
+      "ON": {
+        "turnover": true,
+        "range24": true,
+        "higher_low": true,
+        "above_tenkan": true,
+        "spanb": true,
+        "rsi60": true,
+        "rsi_trough": true,
+        "rsi_rebound": true,
+        "rsi_depth": false,
+        "pullback": false,
+        "base_hold": false
+      },
+      "P": {
+        "MIN_TURNOVER_MIL": 10000,
+        "MIN_RANGE_PCT": 15,
+        "HL_RECENT": 8,
+        "HL_PREV": 8,
+        "SPANB_MODE": "both",
+        "CROSS_BARS": 8,
+        "TOUCH_BARS": 24,
+        "TOUCH_TOL": 0.01,
+        "RSI_WIN": 24,
+        "RSI_PEAK_MIN": 60,
+        "RSI_TROUGH_MIN": 50,
+        "RSI_REBOUND": 3,
+        "RSI_DEPTH_MAX": 14,
+        "PEAK_LOOKBACK": 192,
+        "MIN_PULLBACK_PCT": 25,
+        "BASE_LOOKBACK": 48,
+        "BASE_BARS": 16
+      }
+    },
+    "B": {
+      "_설명": "A와 같고 7번(RSI 눌림 저점 하한)과 8번(RSI 반등 폭)만 느슨하게 한 버전입니다. 7번: 50 -> 40, 8번: 3 -> 1",
+      "base": "A",
+      "P_override": {
+        "RSI_TROUGH_MIN": 40,
+        "RSI_REBOUND": 1
+      }
+    }
   },
-
-  "_설명_P": "조건 값. MIN_TURNOVER_MIL은 24시간 거래대금 하한(백만원, 10000=100억 원), MIN_RANGE_PCT는 24시간 변동폭 하한(%).",
-  "P": {
-    "MIN_TURNOVER_MIL": 10000,
-    "MIN_RANGE_PCT": 15,
-    "HL_RECENT": 8,
-    "HL_PREV": 8,
-    "SPANB_MODE": "both",
-    "CROSS_BARS": 8,
-    "TOUCH_BARS": 24,
-    "TOUCH_TOL": 0.01,
-    "RSI_WIN": 24,
-    "RSI_PEAK_MIN": 60,
-    "RSI_TROUGH_MIN": 50,
-    "RSI_REBOUND": 3,
-    "RSI_DEPTH_MAX": 14,
-    "PEAK_LOOKBACK": 192,
-    "MIN_PULLBACK_PCT": 25,
-    "BASE_LOOKBACK": 48,
-    "BASE_BARS": 16
-  },
-
   "_설명_청산": "결과(성공/실패/만료)를 판정하는 규칙. 목표 +5%, 손절 -3%, 최대 15봉.",
   "TARGET": 0.05,
   "STOP": 0.03,
   "MAX_BARS": 15,
   "FEE": 0.0005,
   "SLIP": 0.0005,
-
   "_설명_수집": "NEAR_ENABLED: 조건이 거의 맞았던 자리(NEAR)도 기록할지. NEAR_MAX_FAILED: 몇 개까지 모자라도 NEAR로 볼지. SCAN_LAST_BARS: 한 번에 최근 몇 봉을 살펴볼지(30분 간격이라 3). COOLDOWN_BARS: 같은 종목에서 이 봉 수 안에는 중복 기록을 건너뜀.",
   "NEAR_ENABLED": true,
   "NEAR_MAX_FAILED": 1,
   "SCAN_LAST_BARS": 3,
   "COOLDOWN_BARS": 15,
-
   "_설명_한도": "MAX_COINS_PER_RUN: 한 번에 살펴볼 최대 종목 수. MAX_CHARTS_PER_RUN: 한 번에 저장할 차트 이미지 최대 수. SAVE_CHART_FOR_NEAR: NEAR도 차트를 저장할지.",
   "FETCH_BARS": 400,
   "MAX_COINS_PER_RUN": 120,
   "MAX_CHARTS_PER_RUN": 10,
   "CHART_BARS": 120,
-  "SAVE_CHART_FOR_NEAR": false
+  "SAVE_CHART_FOR_NEAR": false,
+  "_설명_SETS_ON_P": "ON/P의 의미: ON은 조건 켜기/끄기(true/false), P는 조건 값. MIN_TURNOVER_MIL=24시간 거래대금 하한(백만원), MIN_RANGE_PCT=24시간 변동폭 하한(%)."
 }
