@@ -1,2 +1,4 @@
-﻿run_kst,scanned,new_signal,new_near,labeled,errors
-2026-12-03 08:11,25,2,2,0,0
+﻿run_kst,scanned,new_signal,new_near,labeled,errors,set
+2026-12-03 08:11,25,2,2,0,0,
+2026-12-03 08:51,26,0,0,0,0,A
+2026-12-03 08:51,26,2,5,0,0,B
