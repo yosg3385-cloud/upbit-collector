@@ -1,4 +1,5 @@
-"""업비트 15분봉 패턴 자동 수집기 (깃허브 액션에서 30분마다 실행)
+"""업비트·빗썸 15분봉 패턴 자동 수집기 (깃허브 액션에서 30분마다 실행)
+사용: python collector.py --exchange upbit   또는   python collector.py --exchange bithumb
 
 하는 일
 1) 24시간 거래대금이 기준 근처 이상인 종목만 골라 15분봉을 받는다.
@@ -9,7 +10,7 @@
 4) 이전에 기록한 자리 중 15봉이 지난 것은 결과(성공/실패/만료)를 자동으로 채운다.
 결과: data/signals.csv, charts/*.png, data/run_log.csv
 """
-import os, sys, json, time, argparse
+import os, sys, json, time, argparse, shutil
 import numpy as np
 import pandas as pd
 import requests
@@ -19,16 +20,34 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-BASE = 'https://api.upbit.com/v1'
 KST = 'Asia/Seoul'
+EXCHANGES = {
+    'upbit':   {'base': 'https://api.upbit.com/v1',   'sleep': 0.11, 'to_mode': 'utc'},
+    'bithumb': {'base': 'https://api.bithumb.com/v1', 'sleep': 0.04, 'to_mode': 'kst'},
+}
+EX, BASE, SLEEP, TO_MODE = 'upbit', EXCHANGES['upbit']['base'], 0.11, 'utc'
+
+
+def use_exchange(name):
+    global EX, BASE, SLEEP, TO_MODE
+    EX, BASE = name, EXCHANGES[name]['base']
+    SLEEP, TO_MODE = EXCHANGES[name]['sleep'], EXCHANGES[name]['to_mode']
 BAR = pd.Timedelta(minutes=15)
 sess = requests.Session()
 
-COLS = ['id', 'set', 'type', 'coin', 'bar_kst', 'bar_utc', 'close', 'turnover24_mil', 'range24_pct',
+COLS = ['id', 'exchange', 'set', 'type', 'coin', 'bar_kst', 'bar_utc', 'close', 'turnover24_mil', 'range24_pct',
         'rsi', 'rsi_peak', 'rsi_trough', 'rsi_depth', 'pullback_pct', 'spanb_dist_pct',
-        'tenkan_dist_pct', 'since_below', 'since_touch', 'higher_low', 'passed', 'failed',
+        'tenkan_dist_pct', 'since_below', 'since_touch', 'higher_low',
+        'btc_chg4h_pct', 'btc_chg24h_pct', 'breadth4h_pct', 'breadth24h_pct', 'passed', 'failed',
         'n_failed', 'status', 'entry_price', 'outcome', 'ret_net_pct', 'bars_held',
         'mfe_pct', 'mae_pct', 'labeled_kst', 'chart']
+
+COLS_BASE = list(COLS)
+
+
+def alt_keys(cfg):
+    """여러 청산 규칙(목표/손절 %)의 열 이름"""
+    return [(f'alt_{t:g}_{sx:g}', f'altret_{t:g}_{sx:g}', t, sx) for t, sx in cfg.get('ALT_EXITS', [])]
 
 
 # ---------------------------------------------------------------- 업비트 API
@@ -51,41 +70,56 @@ def get_json(url, params, tries=6):
 
 def krw_markets():
     ms = get_json(f'{BASE}/market/all', {'isDetails': 'false'})
-    return sorted(m['market'] for m in ms if m['market'].startswith('KRW-'))
+    return sorted(m['market'] for m in ms if str(m.get('market', '')).startswith('KRW-'))
 
 
 def tickers_turnover(markets):
     out = {}
-    for k in range(0, len(markets), 100):
-        chunk = markets[k:k + 100]
+    for k in range(0, len(markets), 50):
+        chunk = markets[k:k + 50]
         data = get_json(f'{BASE}/ticker', {'markets': ','.join(chunk)})
         for d in data:
             out[d['market']] = float(d.get('acc_trade_price_24h') or 0)
-        time.sleep(0.11)
+        time.sleep(SLEEP)
     return out
 
 
+def parse_rows(rows):
+    """거래소 응답을 (시각UTC, 시가, 고가, 저가, 종가, 거래대금) 목록으로 통일"""
+    recs = []
+    for r in rows:
+        if r.get('candle_date_time_utc'):
+            ts = pd.Timestamp(r['candle_date_time_utc'], tz='UTC')
+        else:
+            ts = pd.Timestamp(r['candle_date_time_kst'], tz=KST).tz_convert('UTC')
+        price = float(r['trade_price'])
+        tv = r.get('candle_acc_trade_price')
+        turnover = float(tv) if tv is not None else float(r.get('candle_acc_trade_volume') or 0) * price
+        recs.append((ts, float(r['opening_price']), float(r['high_price']), float(r['low_price']), price, turnover))
+    return recs
+
+
 def fetch_candles(market, last_bar, count):
-    rows, to = [], None
-    while len(rows) < count:
-        params = {'market': market, 'count': min(200, count - len(rows))}
+    recs, to, oldest = [], None, None
+    while len(recs) < count:
+        params = {'market': market, 'count': min(200, count - len(recs))}
         if to:
             params['to'] = to
         data = get_json(f'{BASE}/candles/minutes/15', params)
-        time.sleep(0.11)
+        time.sleep(SLEEP)
         if not data:
             break
-        rows += data
-        if len(data) < params['count']:
-            break
-        to = data[-1]['candle_date_time_utc'] + 'Z'
-    if not rows:
+        part = parse_rows(data)
+        recs += part
+        new_oldest = min(p[0] for p in part)
+        if oldest is not None and new_oldest >= oldest:
+            break                                         # 더 오래된 데이터가 없음
+        oldest = new_oldest
+        to = (oldest.strftime('%Y-%m-%dT%H:%M:%SZ') if TO_MODE == 'utc'
+              else oldest.tz_convert(KST).strftime('%Y-%m-%dT%H:%M:%S'))
+    if not recs:
         return None
-    df = pd.DataFrame(rows)
-    df['time'] = pd.to_datetime(df['candle_date_time_utc'], utc=True)
-    df = df.rename(columns={'opening_price': 'open', 'high_price': 'high', 'low_price': 'low',
-                            'trade_price': 'close', 'candle_acc_trade_price': 'turnover'})
-    df = df[['time', 'open', 'high', 'low', 'close', 'turnover']]
+    df = pd.DataFrame(recs, columns=['time', 'open', 'high', 'low', 'close', 'turnover'])
     df = df[df['time'] <= last_bar]                       # 아직 진행 중인 봉은 제외
     df = df.drop_duplicates('time').sort_values('time').set_index('time')
     if len(df) < 150:
@@ -191,6 +225,18 @@ def signal_mask(f, P, ON, skip=None):
 
 
 # ---------------------------------------------------------------- 결과 판정
+def _sim(sh, sl_, entry, close_last, T, S, M):
+    tp, sp = entry * (1 + T), entry * (1 - S)
+    hit_s, hit_t = np.nonzero(sl_ <= sp)[0], np.nonzero(sh >= tp)[0]
+    fs = hit_s[0] if len(hit_s) else M + 1
+    ft = hit_t[0] if len(hit_t) else M + 1
+    if fs <= ft and fs < M:
+        return '실패', -S, fs + 1                           # 같은 봉에서 둘 다 닿으면 손절 우선
+    if ft < fs and ft < M:
+        return '성공', T, ft + 1
+    return '만료', close_last / entry - 1, M
+
+
 def label_outcome(df, i, cfg):
     M, T, S = cfg['MAX_BARS'], cfg['TARGET'], cfg['STOP']
     n = len(df)
@@ -199,19 +245,32 @@ def label_outcome(df, i, cfg):
     entry = float(df['open'].values[i + 1])
     sh = df['high'].values[i + 1:i + 1 + M]
     sl_ = df['low'].values[i + 1:i + 1 + M]
-    tp, sp = entry * (1 + T), entry * (1 - S)
-    hit_s, hit_t = np.nonzero(sl_ <= sp)[0], np.nonzero(sh >= tp)[0]
-    fs = hit_s[0] if len(hit_s) else M + 1
-    ft = hit_t[0] if len(hit_t) else M + 1
-    if fs <= ft and fs < M:
-        outcome, gross, held = '실패', -S, fs + 1          # 같은 봉에서 둘 다 닿으면 손절 우선
-    elif ft < fs and ft < M:
-        outcome, gross, held = '성공', T, ft + 1
-    else:
-        outcome, gross, held = '만료', float(df['close'].values[i + M]) / entry - 1, M
+    close_last = float(df['close'].values[i + M])
     cost = 2 * (cfg['FEE'] + cfg['SLIP'])
-    return dict(entry_price=entry, outcome=outcome, ret_net_pct=(gross - cost) * 100, bars_held=held,
-                mfe_pct=(sh.max() / entry - 1) * 100, mae_pct=(sl_.min() / entry - 1) * 100)
+    outcome, gross, held = _sim(sh, sl_, entry, close_last, T, S, M)
+    res = dict(entry_price=entry, outcome=outcome, ret_net_pct=(gross - cost) * 100, bars_held=held,
+               mfe_pct=(sh.max() / entry - 1) * 100, mae_pct=(sl_.min() / entry - 1) * 100)
+    for k_out, k_ret, t_pct, s_pct in alt_keys(cfg):       # 다른 청산 규칙으로 계산한 결과도 같이 기록
+        o2, g2, _ = _sim(sh, sl_, entry, close_last, t_pct / 100, s_pct / 100, M)
+        res[k_out] = o2
+        res[k_ret] = (g2 - cost) * 100
+    return res
+
+
+# ---------------------------------------------------------------- 시장 상황
+def market_context(frames, t, btc):
+    """신호 시각 t 기준 BTC 등락률과 시장 상승 종목 비율(스캔한 종목 대상)"""
+    def chg(df, bars):
+        if df is None or t not in df.index:
+            return np.nan
+        i = df.index.get_loc(t)
+        return (df['close'].iloc[i] / df['close'].iloc[i - bars] - 1) * 100 if i - bars >= 0 else np.nan
+    b = frames.get(btc)
+    out = {'btc_chg4h_pct': rnd(chg(b, 16)), 'btc_chg24h_pct': rnd(chg(b, 96))}
+    for name, bars in (('breadth4h_pct', 16), ('breadth24h_pct', 96)):
+        vals = [v for v in (chg(df, bars) for df in frames.values()) if np.isfinite(v)]
+        out[name] = rnd(np.mean([v > 0 for v in vals]) * 100, 0) if len(vals) >= 5 else ''
+    return out
 
 
 # ---------------------------------------------------------------- 차트 이미지
@@ -263,10 +322,10 @@ def rnd(v, nd=2):
         return ''
 
 
-def make_record(kind, sym, f, i, t, passed, failed, set_name):
+def make_record(kind, sym, f, i, t, passed, failed, set_name, ctx=None):
     sb, tk = f['spanB'][i], f['tenkan'][i]
     return {
-        'id': f"{sym}|{t.strftime('%Y%m%d%H%M')}", 'set': set_name, 'type': kind, 'coin': sym,
+        'id': f"{sym}|{t.strftime('%Y%m%d%H%M')}", 'exchange': EX, 'set': set_name, 'type': kind, 'coin': sym,
         'bar_kst': t.tz_convert(KST).strftime('%Y-%m-%d %H:%M'),
         'bar_utc': t.strftime('%Y-%m-%dT%H:%M:%S'),
         'close': f['close'][i], 'turnover24_mil': rnd(f['turn24'][i], 0), 'range24_pct': rnd(f['range24'][i] * 100),
@@ -277,7 +336,7 @@ def make_record(kind, sym, f, i, t, passed, failed, set_name):
         'since_below': int(min(f['since_below'][i], 999)), 'since_touch': int(min(f['since_touch'][i], 999)),
         'higher_low': int(bool(f['hl'][i])), 'passed': ','.join(passed), 'failed': ','.join(failed),
         'n_failed': len(failed), 'status': 'pending', 'entry_price': '', 'outcome': '', 'ret_net_pct': '',
-        'bars_held': '', 'mfe_pct': '', 'mae_pct': '', 'labeled_kst': '', 'chart': ''}
+        'bars_held': '', 'mfe_pct': '', 'mae_pct': '', 'labeled_kst': '', 'chart': '', **(ctx or {})}
 
 
 def load_log(path, set_name):
@@ -287,6 +346,7 @@ def load_log(path, set_name):
             if c not in df.columns:
                 df[c] = ''
         df.loc[df['set'] == '', 'set'] = set_name
+        df.loc[df['exchange'] == '', 'exchange'] = EX
         return df[COLS]
     return pd.DataFrame(columns=COLS)
 
@@ -311,46 +371,99 @@ def resolve_sets(cfg):
 WINDOW_KEYS = ['HL_RECENT', 'HL_PREV', 'TOUCH_TOL', 'RSI_WIN', 'PEAK_LOOKBACK', 'BASE_LOOKBACK']
 
 
+def migrate_legacy(data_dir, chart_dir, set_names):
+    """예전 구조(data/A, data/B, data/run_log.csv, charts/*.png)를 업비트 폴더로 옮김 (업비트 실행에서만)"""
+    root = os.path.join(data_dir, 'upbit')
+    moved = []
+    for name in set_names:
+        new = os.path.join(root, name, 'signals.csv')
+        if os.path.exists(new):
+            continue
+        for old in (os.path.join(data_dir, name, 'signals.csv'),
+                    os.path.join(data_dir, 'signals.csv') if name == 'A' else None):
+            if old and os.path.exists(old):
+                os.makedirs(os.path.dirname(new), exist_ok=True)
+                shutil.move(old, new)
+                moved.append(f'{os.path.relpath(old, data_dir)} -> upbit/{name}/signals.csv')
+                break
+    old_log, new_log = os.path.join(data_dir, 'run_log.csv'), os.path.join(root, 'run_log.csv')
+    if os.path.exists(old_log) and not os.path.exists(new_log):
+        os.makedirs(root, exist_ok=True)
+        shutil.move(old_log, new_log)
+        moved.append('run_log.csv -> upbit/run_log.csv')
+    if os.path.isdir(chart_dir):
+        dst = os.path.join(chart_dir, 'upbit')
+        for fn in os.listdir(chart_dir):
+            p = os.path.join(chart_dir, fn)
+            if fn.lower().endswith('.png') and os.path.isfile(p):
+                os.makedirs(dst, exist_ok=True)
+                shutil.move(p, os.path.join(dst, fn))
+                moved.append(f'charts/{fn} -> charts/upbit/')
+    return moved
+
+
+def fix_chart_paths(df):
+    """예전 기록의 'charts/파일.png' 를 'charts/거래소/파일.png' 로 고침"""
+    def fx(p):
+        if p.startswith('charts/') and not p.startswith(f'charts/{EX}/'):
+            return f'charts/{EX}/' + p[len('charts/'):]
+        return p
+    df['chart'] = df['chart'].apply(fx)
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument('--exchange', default='upbit', choices=list(EXCHANGES), help='upbit 또는 bithumb')
     ap.add_argument('--now', default=None, help='시험용: 현재 시각(UTC, 예 2026-12-02T05:10:00)')
     ap.add_argument('--data-dir', default=os.path.join(HERE, 'data'))
     ap.add_argument('--chart-dir', default=os.path.join(HERE, 'charts'))
     ap.add_argument('--config', default=os.path.join(HERE, 'config.json'))
     args = ap.parse_args()
+    use_exchange(args.exchange)
 
     cfg = json.load(open(args.config, encoding='utf-8'))
+    COLS[:] = COLS_BASE + [c for k in alt_keys(cfg) for c in k[:2]]      # 여러 청산 규칙 열을 추가
     sets = resolve_sets(cfg)
-    os.makedirs(args.data_dir, exist_ok=True); os.makedirs(args.chart_dir, exist_ok=True)
-    log_path = os.path.join(args.data_dir, 'run_log.csv')
+    ex_over = cfg.get('EXCHANGE_P_OVERRIDE', {}).get(EX, {})        # 거래소별로 다르게 쓸 조건 값
+    for d in sets.values():
+        d['P'] = {**d['P'], **ex_over}
+    data_root = os.path.join(args.data_dir, EX)
+    chart_root = os.path.join(args.chart_dir, EX)
+    os.makedirs(data_root, exist_ok=True); os.makedirs(chart_root, exist_ok=True)
+    log_path = os.path.join(data_root, 'run_log.csv')
+
+    if EX == 'upbit':
+        for line in migrate_legacy(args.data_dir, args.chart_dir, list(sets)):
+            print('이전:', line)
 
     def sig_path(name):
-        d = os.path.join(args.data_dir, name)
+        d = os.path.join(data_root, name)
         os.makedirs(d, exist_ok=True)
         return os.path.join(d, 'signals.csv')
 
-    legacy = os.path.join(args.data_dir, 'signals.csv')      # 예전 한 개짜리 기록 → A 폴더로 이동
-    if 'A' in sets and os.path.exists(legacy) and not os.path.exists(sig_path('A')):
-        os.replace(legacy, sig_path('A'))
-        print('예전 data/signals.csv 를 data/A/signals.csv 로 옮겼습니다')
-
     now = pd.Timestamp(args.now, tz='UTC') if args.now else pd.Timestamp.now(tz='UTC')
     last_bar = now.floor('15min') - BAR                   # 마지막으로 완성된 봉의 시작 시각
-    print(f'[{now.tz_convert(KST):%Y-%m-%d %H:%M} KST] 수집 시작, 조건식 {list(sets)}, 마지막 완성 봉 {last_bar.tz_convert(KST):%H:%M} 시작')
+    print(f'[{EX}] [{now.tz_convert(KST):%Y-%m-%d %H:%M} KST] 수집 시작, 조건식 {list(sets)}, 마지막 완성 봉 {last_bar.tz_convert(KST):%H:%M} 시작')
 
     logs = {name: load_log(sig_path(name), name) for name in sets}
+    for lg in logs.values():
+        fix_chart_paths(lg)
     errors = 0
     markets = krw_markets()
     turn = tickers_turnover(markets)
     mins = [d['P']['MIN_TURNOVER_MIL'] for d in sets.values() if d['ON'].get('turnover')] or [0]
     floor_won = min(mins) * 1e6 * 0.8
-    cands = sorted([m for m in markets if turn.get(m, 0) >= floor_won], key=lambda m: -turn[m])
+    cands = sorted([m for m in markets if turn.get(m, 0) >= floor_won], key=lambda m: -turn.get(m, 0))
+    if markets and max(turn.values() or [0]) == 0:
+        print('경고: 24시간 거래대금을 읽지 못했습니다. 종목 목록 앞쪽부터 살펴봅니다.')
+        cands = markets
     cands = cands[:cfg['MAX_COINS_PER_RUN']]
     pend_coins = []
     for lg in logs.values():
         pend_coins += list(lg.loc[lg['status'] == 'pending', 'coin'])
-    need = list(dict.fromkeys(cands + pend_coins))
-    print(f'후보 종목 {len(cands)}개 (거래대금 기준), 결과 대기 {len(pend_coins)}건')
+    btc = cfg.get('BTC_MARKET', 'KRW-BTC')
+    need = list(dict.fromkeys(cands + pend_coins + ([btc] if cfg.get('MARKET_CONTEXT', True) and btc in markets else [])))
+    print(f'전체 {len(markets)}종목 중 후보 {len(cands)}개 (거래대금 기준), 결과 대기 {len(pend_coins)}건')
 
     frames = {}
     for m in need:
@@ -377,7 +490,7 @@ def main():
             if res is None:
                 continue
             for key, v in res.items():
-                old.loc[k, key] = str(int(v)) if key == 'bars_held' else str(rnd(v, 4))
+                old.loc[k, key] = v if isinstance(v, str) else (str(int(v)) if key == 'bars_held' else str(rnd(v, 4)))
             old.loc[k, ['status', 'outcome', 'labeled_kst']] = ['done', res['outcome'], now.tz_convert(KST).strftime('%Y-%m-%d %H:%M')]
             labeled[name] += 1
 
@@ -388,6 +501,7 @@ def main():
         for _, r in lg.iterrows():
             hist[name].setdefault(r['coin'], []).append((pd.Timestamp(r['bar_utc'], tz='UTC'), r['type']))
     new_rows = {name: [] for name in sets}
+    ctx_cache = {}
     charts = 0
     K, CD = cfg['SCAN_LAST_BARS'], pd.Timedelta(minutes=15 * cfg['COOLDOWN_BARS'])
     for m in cands:
@@ -420,20 +534,26 @@ def main():
                         continue
                     if any(pd.Timedelta(0) < (t - bt) < CD and (kind == 'NEAR' or kd == 'SIGNAL') for bt, kd in hist[name].get(m, [])):
                         continue
-                    rec = make_record(kind, m, f, i, t, passed, failed, name)
+                    if cfg.get('MARKET_CONTEXT', True):
+                        if t not in ctx_cache:
+                            ctx_cache[t] = market_context(frames, t, btc)
+                        ctx = ctx_cache[t]
+                    else:
+                        ctx = None
+                    rec = make_record(kind, m, f, i, t, passed, failed, name, ctx)
                     if kind == 'SIGNAL' or cfg['SAVE_CHART_FOR_NEAR']:
                         tag = '' if kind == 'SIGNAL' else f'_{name}'      # SIGNAL 차트는 조건식끼리 같은 파일을 같이 씀
                         fn = f"{t.tz_convert(KST).strftime('%Y%m%d_%H%M')}_{m}_{kind}{tag}.png"
-                        fpath = os.path.join(args.chart_dir, fn)
+                        fpath = os.path.join(chart_root, fn)
                         if os.path.exists(fpath):
-                            rec['chart'] = f'charts/{fn}'
+                            rec['chart'] = f'charts/{EX}/{fn}'
                         elif charts < cfg['MAX_CHARTS_PER_RUN']:
                             try:
                                 info = (f"turnover24 {f['turn24'][i]:,.0f}M  range24 {f['range24'][i]*100:.1f}%  RSI {f['rsi'][i]:.1f} "
                                         f"(peak {f['rsi_pk'][i]:.0f} / trough {f['rsi_tr'][i]:.0f})\n"
                                         f"pullback {f['pb'][i]*100:.1f}%  spanB dist {rec['spanb_dist_pct']}%  set {name}  failed: {','.join(failed) or '-'}")
-                                make_chart(df, f, i, fpath, f"{m} | {t.tz_convert(KST):%Y-%m-%d %H:%M} KST | {kind}", info, cfg)
-                                rec['chart'] = f'charts/{fn}'
+                                make_chart(df, f, i, fpath, f"{EX.upper()} {m} | {t.tz_convert(KST):%Y-%m-%d %H:%M} KST | {kind}", info, cfg)
+                                rec['chart'] = f'charts/{EX}/{fn}'
                                 charts += 1
                             except Exception as ex:
                                 print(f'  차트 실패 {m}: {ex}')
@@ -450,9 +570,10 @@ def main():
         out = pd.concat([old, pd.DataFrame(nr, columns=COLS)], ignore_index=True) if nr else old
         out.to_csv(sig_path(name), index=False, encoding='utf-8-sig')
         n_sig = sum(r['type'] == 'SIGNAL' for r in nr)
-        runrows.append({'run_kst': now.tz_convert(KST).strftime('%Y-%m-%d %H:%M'), 'set': name, 'scanned': len(frames),
-                        'new_signal': n_sig, 'new_near': len(nr) - n_sig, 'labeled': labeled[name], 'errors': errors})
-        print(f'[{name}] 완료: 새 SIGNAL {n_sig}, 새 NEAR {len(nr) - n_sig}, 결과 채움 {labeled[name]}, 오류 {errors}')
+        runrows.append({'run_kst': now.tz_convert(KST).strftime('%Y-%m-%d %H:%M'), 'exchange': EX, 'set': name,
+                        'scanned': len(frames), 'new_signal': n_sig, 'new_near': len(nr) - n_sig,
+                        'labeled': labeled[name], 'errors': errors})
+        print(f'[{EX}/{name}] 완료: 새 SIGNAL {n_sig}, 새 NEAR {len(nr) - n_sig}, 결과 채움 {labeled[name]}, 오류 {errors}')
     runlog = pd.DataFrame(runrows)
     if os.path.exists(log_path):
         runlog = pd.concat([pd.read_csv(log_path, encoding='utf-8-sig'), runlog], ignore_index=True).tail(3000)
