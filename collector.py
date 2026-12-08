@@ -287,6 +287,7 @@ def signal_mask(f, P, ON, skip=None):
         return ON.get(k, False) and k != skip
     with np.errstate(invalid='ignore'):
         if use('turnover'):     m &= f['turn24'] >= P['MIN_TURNOVER_MIL']
+        if use('turnover_max'): m &= f['turn24'] <= P['MAX_TURNOVER_MIL']
         if use('range24'):      m &= f['range24'] >= P['MIN_RANGE_PCT'] / 100
         if use('higher_low'):   m &= f['hl']
         if use('above_tenkan'): m &= f['above_tenkan']
@@ -300,6 +301,7 @@ def signal_mask(f, P, ON, skip=None):
         if use('rsi_rebound'):  m &= had60 & (f['rsi'] >= f['rsi_tr'] + P['RSI_REBOUND'])
         if use('rsi_depth'):    m &= had60 & ((f['rsi_pk'] - f['rsi_tr']) <= P['RSI_DEPTH_MAX'])
         if use('pullback'):     m &= f['pb'] >= P['MIN_PULLBACK_PCT'] / 100
+        if use('pullback_max'): m &= f['pb'] <= P['MAX_PULLBACK_PCT'] / 100
         if use('base_hold'):    m &= f['base_age'] >= P['BASE_BARS']
         if use('h4_cloud'):     m &= f['h4_a'] >= f['h4_b']                        # 4시간봉 선행스팬A ≥ B
         if use('h4_sma'):       m &= f['close'] >= f['h4_sma']                     # 가격 ≥ 4시간봉 단순이평

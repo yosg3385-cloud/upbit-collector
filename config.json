@@ -16,10 +16,13 @@
         "pullback": false,
         "base_hold": false,
         "h4_cloud": false,
-        "h4_sma": false
+        "h4_sma": false,
+        "turnover_max": false,
+        "pullback_max": false
       },
       "P": {
         "MIN_TURNOVER_MIL": 10000,
+        "MAX_TURNOVER_MIL": 30000,
         "MIN_RANGE_PCT": 15,
         "HL_RECENT": 8,
         "HL_PREV": 8,
@@ -34,6 +37,7 @@
         "RSI_DEPTH_MAX": 14,
         "PEAK_LOOKBACK": 192,
         "MIN_PULLBACK_PCT": 25,
+        "MAX_PULLBACK_PCT": 25,
         "BASE_LOOKBACK": 48,
         "BASE_BARS": 16,
         "H4_SMA_N": 20,
@@ -61,6 +65,14 @@
       "ON_override": {
         "h4_cloud": true,
         "h4_sma": true
+      }
+    },
+    "E": {
+      "_설명": "A와 같고 2가지 상한 필터를 추가한 버전입니다: ① 24시간 거래대금 300억(30000백만원) 이하(turnover_max), ② 최근 192봉 고점 대비 낙폭 25% 이하(pullback_max). A·B 실측 데이터에서 과열 코인과 25% 초과 급락 반등의 손절률이 높았던 점을 보완하는 실험용 세트입니다.",
+      "base": "A",
+      "ON_override": {
+        "turnover_max": true,
+        "pullback_max": true
       }
     }
   },
