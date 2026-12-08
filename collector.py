@@ -38,7 +38,8 @@ sess = requests.Session()
 COLS = ['id', 'exchange', 'set', 'type', 'coin', 'bar_kst', 'bar_utc', 'close', 'turnover24_mil', 'range24_pct',
         'rsi', 'rsi_peak', 'rsi_trough', 'rsi_depth', 'pullback_pct', 'spanb_dist_pct',
         'tenkan_dist_pct', 'since_below', 'since_touch', 'higher_low',
-        'btc_chg4h_pct', 'btc_chg24h_pct', 'breadth4h_pct', 'breadth24h_pct', 'passed', 'failed',
+        'btc_chg4h_pct', 'btc_chg24h_pct', 'breadth4h_pct', 'breadth24h_pct',
+        'h4_cloud_ok', 'h4_cloud_gap_pct', 'h4_sma_pct', 'passed', 'failed',
         'n_failed', 'status', 'entry_price', 'outcome', 'ret_net_pct', 'bars_held',
         'mfe_pct', 'mae_pct', 'labeled_kst', 'chart']
 
@@ -51,21 +52,31 @@ def alt_keys(cfg):
 
 
 # ---------------------------------------------------------------- 업비트 API
+HEADERS = {'User-Agent': 'Mozilla/5.0 (compatible; pattern-collector/1.0)', 'Accept': 'application/json'}
+
+
 def get_json(url, params, tries=6):
-    last = None
+    last, body = None, ''
     for t in range(tries):
         try:
-            r = sess.get(url, params=params, timeout=20)
+            r = sess.get(url, params=params, timeout=20, headers=HEADERS)
             last = r.status_code
             if r.status_code == 200:
-                return r.json()
-            if r.status_code == 429:
-                time.sleep(1.5 + t)
-                continue
-        except requests.RequestException:
-            pass
+                try:
+                    return r.json()
+                except ValueError:
+                    body = (getattr(r, 'text', '') or '')[:150]
+            else:
+                body = (getattr(r, 'text', '') or '')[:150]
+                if r.status_code == 429:
+                    time.sleep(1.5 + t)
+                    continue
+                if r.status_code in (400, 404, 422):
+                    break                                 # 요청 형식이 잘못된 경우라 반복해도 소용없음
+        except requests.RequestException as ex:
+            body = str(ex)[:150]
         time.sleep(0.6 + 0.6 * t)
-    raise RuntimeError(f'요청 실패({last}): {url}')
+    raise RuntimeError(f'요청 실패({last}): {url} {params} 응답: {body}')
 
 
 def krw_markets():
@@ -105,7 +116,13 @@ def fetch_candles(market, last_bar, count):
         params = {'market': market, 'count': min(200, count - len(recs))}
         if to:
             params['to'] = to
-        data = get_json(f'{BASE}/candles/minutes/15', params)
+        try:
+            data = get_json(f'{BASE}/candles/minutes/15', params)
+        except Exception as ex:
+            if recs:
+                print(f'  {market} 추가 페이지 실패, 받은 {len(recs)}개로 계속: {ex}')
+                break
+            raise
         time.sleep(SLEEP)
         if not data:
             break
@@ -116,7 +133,7 @@ def fetch_candles(market, last_bar, count):
             break                                         # 더 오래된 데이터가 없음
         oldest = new_oldest
         to = (oldest.strftime('%Y-%m-%dT%H:%M:%SZ') if TO_MODE == 'utc'
-              else oldest.tz_convert(KST).strftime('%Y-%m-%dT%H:%M:%S'))
+              else oldest.tz_convert(KST).strftime('%Y-%m-%d %H:%M:%S'))
     if not recs:
         return None
     df = pd.DataFrame(recs, columns=['time', 'open', 'high', 'low', 'close', 'turnover'])
@@ -133,6 +150,68 @@ def fetch_candles(market, last_bar, count):
     return df
 
 
+def fetch_candles_4h(market, last_bar, count=200):
+    """4시간봉(240분). 신호 시점에 이미 끝난 봉만 쓰도록 진행 중인 봉은 뺀다"""
+    recs, to, oldest = [], None, None
+    while len(recs) < count:
+        params = {'market': market, 'count': min(200, count - len(recs))}
+        if to:
+            params['to'] = to
+        try:
+            data = get_json(f'{BASE}/candles/minutes/240', params)
+        except Exception:
+            if recs:
+                break
+            raise
+        time.sleep(SLEEP)
+        if not data:
+            break
+        part = parse_rows(data)
+        recs += part
+        new_oldest = min(p[0] for p in part)
+        if oldest is not None and new_oldest >= oldest:
+            break
+        oldest = new_oldest
+        to = (oldest.strftime('%Y-%m-%dT%H:%M:%SZ') if TO_MODE == 'utc'
+              else oldest.tz_convert(KST).strftime('%Y-%m-%d %H:%M:%S'))
+    if not recs:
+        return None
+    df = pd.DataFrame(recs, columns=['time', 'open', 'high', 'low', 'close', 'turnover'])
+    df = df[df['time'] + pd.Timedelta(hours=4) <= last_bar + BAR]      # 끝난 4시간봉만
+    df = df.drop_duplicates('time').sort_values('time').set_index('time')
+    if len(df) < 80:
+        return None                                                    # 선행스팬 계산에 필요한 최소 봉 수
+    full = pd.date_range(df.index[0], df.index[-1], freq='4h')
+    df = df.reindex(full)
+    df['close'] = df['close'].ffill()
+    for c in ('open', 'high', 'low'):
+        df[c] = df[c].fillna(df['close'])
+    return df
+
+
+def attach_h4(f, df15, df4, P):
+    """15분봉마다 '그 시점에 이미 끝난 마지막 4시간봉' 기준의 선행스팬A·B와 단순이평을 붙임"""
+    n = f['n']
+    a, b, s = np.full(n, np.nan), np.full(n, np.nan), np.full(n, np.nan)
+    if df4 is not None and len(df4) >= 80:
+        h, l, c = df4['high'], df4['low'], df4['close']
+        tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
+        kijun = (h.rolling(26).max() + l.rolling(26).min()) / 2
+        raw_a = (tenkan + kijun) / 2
+        raw_b = (h.rolling(52).max() + l.rolling(52).min()) / 2
+        if P.get('H4_CLOUD_MODE', 'now') == 'now':
+            A4, B4 = raw_a.shift(26).values, raw_b.shift(26).values       # 지금 봉 위에 그려진 구름
+        else:
+            A4, B4 = raw_a.values, raw_b.values                           # 앞으로 그려질 구름
+        S4 = c.rolling(P.get('H4_SMA_N', 20)).mean().values
+        ends = (df4.index + pd.Timedelta(hours=4)).values
+        t_end15 = (df15.index + BAR).values
+        j = np.searchsorted(ends, t_end15, side='right') - 1               # 마지막으로 끝난 4시간봉
+        ok = j >= 0
+        a[ok], b[ok], s[ok] = A4[j[ok]], B4[j[ok]], S4[j[ok]]
+    f['h4_a'], f['h4_b'], f['h4_sma'] = a, b, s
+
+
 # ---------------------------------------------------------------- 지표와 조건 (백테스트 노트북과 같은 계산)
 def since_last(event):
     n = len(event)
@@ -142,7 +221,7 @@ def since_last(event):
     return np.where(prev > -10**8, ar - prev, 10**9)
 
 
-def build_features(df, P):
+def build_features(df, P, df4=None):
     h, l, c, o = df['high'], df['low'], df['close'], df['open']
     n = len(df)
     tenkan = (h.rolling(9).max() + l.rolling(9).min()) / 2
@@ -198,6 +277,7 @@ def build_features(df, P):
     if n >= BL:
         age[BL - 1:] = (BL - 1) - sliding_window_view(lv, BL).argmin(axis=1)
     f['base_age'] = age
+    attach_h4(f, df, df4, P)
     return f
 
 
@@ -221,6 +301,8 @@ def signal_mask(f, P, ON, skip=None):
         if use('rsi_depth'):    m &= had60 & ((f['rsi_pk'] - f['rsi_tr']) <= P['RSI_DEPTH_MAX'])
         if use('pullback'):     m &= f['pb'] >= P['MIN_PULLBACK_PCT'] / 100
         if use('base_hold'):    m &= f['base_age'] >= P['BASE_BARS']
+        if use('h4_cloud'):     m &= f['h4_a'] >= f['h4_b']                        # 4시간봉 선행스팬A ≥ B
+        if use('h4_sma'):       m &= f['close'] >= f['h4_sma']                     # 가격 ≥ 4시간봉 단순이평
     return m
 
 
@@ -334,7 +416,11 @@ def make_record(kind, sym, f, i, t, passed, failed, set_name, ctx=None):
         'spanb_dist_pct': rnd((f['close'][i] / sb - 1) * 100) if np.isfinite(sb) else '',
         'tenkan_dist_pct': rnd((f['close'][i] / tk - 1) * 100) if np.isfinite(tk) else '',
         'since_below': int(min(f['since_below'][i], 999)), 'since_touch': int(min(f['since_touch'][i], 999)),
-        'higher_low': int(bool(f['hl'][i])), 'passed': ','.join(passed), 'failed': ','.join(failed),
+        'higher_low': int(bool(f['hl'][i])),
+        'h4_cloud_ok': (int(f['h4_a'][i] >= f['h4_b'][i]) if np.isfinite(f['h4_a'][i]) and np.isfinite(f['h4_b'][i]) else ''),
+        'h4_cloud_gap_pct': (rnd((f['h4_a'][i] / f['h4_b'][i] - 1) * 100) if np.isfinite(f['h4_a'][i]) and np.isfinite(f['h4_b'][i]) and f['h4_b'][i] else ''),
+        'h4_sma_pct': (rnd((f['close'][i] / f['h4_sma'][i] - 1) * 100) if np.isfinite(f['h4_sma'][i]) and f['h4_sma'][i] else ''),
+        'passed': ','.join(passed), 'failed': ','.join(failed),
         'n_failed': len(failed), 'status': 'pending', 'entry_price': '', 'outcome': '', 'ret_net_pct': '',
         'bars_held': '', 'mfe_pct': '', 'mae_pct': '', 'labeled_kst': '', 'chart': '', **(ctx or {})}
 
@@ -368,7 +454,7 @@ def resolve_sets(cfg):
     return sets
 
 
-WINDOW_KEYS = ['HL_RECENT', 'HL_PREV', 'TOUCH_TOL', 'RSI_WIN', 'PEAK_LOOKBACK', 'BASE_LOOKBACK']
+WINDOW_KEYS = ['HL_RECENT', 'HL_PREV', 'TOUCH_TOL', 'RSI_WIN', 'PEAK_LOOKBACK', 'BASE_LOOKBACK', 'H4_SMA_N', 'H4_CLOUD_MODE']
 
 
 def migrate_legacy(data_dir, chart_dir, set_names):
@@ -475,6 +561,19 @@ def main():
             errors += 1
             print(f'  {m} 받기 실패: {ex}')
 
+    h4_needed = cfg.get('H4_RECORD', True) or any(d['ON'].get('h4_cloud') or d['ON'].get('h4_sma') for d in sets.values())
+    frames4 = {}
+    if h4_needed:
+        for m in cands:
+            if m not in frames:
+                continue
+            try:
+                frames4[m] = fetch_candles_4h(m, last_bar)
+            except Exception as ex:
+                errors += 1
+                print(f'  {m} 4시간봉 받기 실패: {ex}')
+        print(f'4시간봉을 받은 종목 {sum(v is not None for v in frames4.values())}/{len(cands)}')
+
     # 1) 결과 대기 건 판정 (조건식마다)
     labeled = {name: 0 for name in sets}
     for name, old in logs.items():
@@ -514,9 +613,9 @@ def main():
             active = [k for k, v in ON.items() if v]
             hard = [k for k in ('turnover', 'range24') if k in active]
             try:
-                wk = tuple(P[k] for k in WINDOW_KEYS)
+                wk = tuple(P.get(k) for k in WINDOW_KEYS)
                 if wk not in fcache:
-                    fcache[wk] = build_features(df, P)
+                    fcache[wk] = build_features(df, P, frames4.get(m))
                 f = fcache[wk]
                 cm = {k: signal_mask(f, P, {k: True}) for k in active}
                 for i in range(f['n'] - K, f['n']):
@@ -564,6 +663,9 @@ def main():
                 errors += 1
                 print(f'  [{name}] {m} 계산 실패: {ex}')
 
+    no_data = bool(cands) and not frames
+    if no_data:
+        print(f'오류: 후보 {len(cands)}종목 중 한 종목도 캔들을 받지 못했습니다. 위의 \'받기 실패\' 메시지를 확인하세요.')
     runrows = []
     for name, old in logs.items():
         nr = new_rows[name]
@@ -578,6 +680,8 @@ def main():
     if os.path.exists(log_path):
         runlog = pd.concat([pd.read_csv(log_path, encoding='utf-8-sig'), runlog], ignore_index=True).tail(3000)
     runlog.to_csv(log_path, index=False, encoding='utf-8-sig')
+    if no_data:
+        sys.exit(1)                                       # 깃허브 화면에 빨간 X로 표시되게 함
 
 
 if __name__ == '__main__':

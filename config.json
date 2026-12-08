@@ -14,7 +14,9 @@
         "rsi_rebound": true,
         "rsi_depth": false,
         "pullback": false,
-        "base_hold": false
+        "base_hold": false,
+        "h4_cloud": false,
+        "h4_sma": false
       },
       "P": {
         "MIN_TURNOVER_MIL": 10000,
@@ -33,7 +35,9 @@
         "PEAK_LOOKBACK": 192,
         "MIN_PULLBACK_PCT": 25,
         "BASE_LOOKBACK": 48,
-        "BASE_BARS": 16
+        "BASE_BARS": 16,
+        "H4_SMA_N": 20,
+        "H4_CLOUD_MODE": "now"
       }
     },
     "B": {
@@ -49,6 +53,14 @@
       "base": "A",
       "P_override": {
         "MIN_RANGE_PCT": 20
+      }
+    },
+    "D": {
+      "_설명": "A와 같고 4시간봉 조건 2개를 더한 버전입니다: ① 4시간봉 선행스팬A ≥ 선행스팬B(지금 봉 위에 그려진 구름), ② 가격 ≥ 4시간봉 단순이평 20선. 신호 시점에 이미 끝난 4시간봉만 씁니다. 구름 기준은 P_override의 H4_CLOUD_MODE를 'future'로 바꾸면 앞으로 그려질 구름이 됩니다.",
+      "base": "A",
+      "ON_override": {
+        "h4_cloud": true,
+        "h4_sma": true
       }
     }
   },
@@ -101,5 +113,7 @@
     ]
   ],
   "MARKET_CONTEXT": true,
-  "BTC_MARKET": "KRW-BTC"
+  "BTC_MARKET": "KRW-BTC",
+  "_설명_4시간": "H4_RECORD: true면 모든 기록에 4시간봉 값(h4_cloud_ok, h4_cloud_gap_pct, h4_sma_pct)을 같이 남깁니다. 4시간 조건을 쓰지 않는 조건식(A·B·C)의 기록으로도 나중에 '4시간 조건을 넣었다면'을 확인할 수 있습니다.",
+  "H4_RECORD": true
 }
