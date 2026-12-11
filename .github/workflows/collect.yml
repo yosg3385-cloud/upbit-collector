@@ -2,7 +2,7 @@ name: collect
 
 on:
   schedule:
-    - cron: '*/30 * * * *'     # 30분마다 (UTC 기준이지만 30분 간격이라 한국 시간과 같게 돕니다)
+    - cron: '*/15 * * * *'     # 15분마다 (UTC 기준이지만 15분 간격이라 한국 시간과 같게 돕니다)
   workflow_dispatch:            # Actions 탭에서 수동으로 실행하는 버튼
 
 permissions:
